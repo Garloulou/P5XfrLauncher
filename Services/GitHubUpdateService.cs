@@ -48,14 +48,19 @@ public sealed class GitHubUpdateService : IGitHubUpdateService
 
         _httpClient = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(60)
+            Timeout = TimeSpan.FromMinutes(5)
         };
         _httpClient.DefaultRequestHeaders.Add("User-Agent", "LauncherP5XFr");
-        _httpClient.DefaultRequestHeaders.Add("Accept", "application/vnd.github.v3+json");
     }
 
-    private void ApplyAuthenticationHeaders(HttpRequestMessage request)
+    private void ApplyAuthenticationHeaders(HttpRequestMessage request, bool isApiRequest = true)
     {
+        if (isApiRequest)
+        {
+            request.Headers.Accept.Clear();
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github.v3+json"));
+        }
+
         if (!string.IsNullOrWhiteSpace(_configService.Config.GitHubToken))
         {
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _configService.Config.GitHubToken.Trim());
@@ -123,7 +128,18 @@ public sealed class GitHubUpdateService : IGitHubUpdateService
 
             if (response.StatusCode == HttpStatusCode.Forbidden || (int)response.StatusCode == 429)
             {
-                _logger.Warn("GitHub API : Limite de requêtes atteinte (Rate Limit).");
+                _logger.Warn("GitHub API : Limite de requêtes atteinte (Rate Limit). Bascule vers la résolution web GitHub...");
+                var webRelease = await ResolveReleaseFromWebAsync(repo, ct).ConfigureAwait(false);
+                if (webRelease != null)
+                {
+                    _cachedRelease = webRelease;
+                    var isWebUpdate = IsReleaseNewer(webRelease.TagName, localVersion?.Tag);
+                    var webStatus = isWebUpdate
+                        ? $"Mise à jour disponible : {webRelease.TagName}"
+                        : (localVersion != null ? "Traduction à jour." : "Traduction non installée.");
+                    return (isWebUpdate, webRelease, webStatus);
+                }
+
                 return (false, _cachedRelease, "Limite de requêtes GitHub atteinte. Configurez un token dans les paramètres ou réessayez plus tard.");
             }
 
@@ -241,6 +257,10 @@ public sealed class GitHubUpdateService : IGitHubUpdateService
             }
 
             var targetDir = GameLocator.GetGameClientDirectory(gameDir);
+            if (!PathSecurityHelper.IsDirectoryWritable(targetDir))
+            {
+                throw new UnauthorizedAccessException($"Le dossier '{targetDir}' est protégé en écriture. Lancez le launcher en tant qu'administrateur ou modifiez les autorisations du dossier.");
+            }
 
             // 4. Create Backup before extraction
             progress.Report(new DownloadProgressInfo(asset.Size, asset.Size, 100, 0, "Création d'une sauvegarde de sécurité..."));
@@ -334,16 +354,20 @@ public sealed class GitHubUpdateService : IGitHubUpdateService
 
     private async Task DownloadAssetWithProgressAsync(
         string downloadUrl,
-        long totalBytes,
+        long knownTotalBytes,
         string destinationFilePath,
         IProgress<DownloadProgressInfo> progress,
         CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
-        ApplyAuthenticationHeaders(request);
+        ApplyAuthenticationHeaders(request, isApiRequest: false);
 
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
+
+        var totalBytes = knownTotalBytes > 0
+            ? knownTotalBytes
+            : (response.Content.Headers.ContentLength ?? 0);
 
         var contentStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var fileStream = new FileStream(destinationFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
@@ -363,10 +387,71 @@ public sealed class GitHubUpdateService : IGitHubUpdateService
             {
                 lastReport = DateTime.UtcNow;
                 var speed = bytesReceived / Math.Max(stopwatch.Elapsed.TotalSeconds, 0.001);
-                var pct = totalBytes > 0 ? (bytesReceived * 100.0 / totalBytes) : 0;
-                var status = $"Téléchargement : {bytesReceived / (1024 * 1024.0):F1} / {totalBytes / (1024 * 1024.0):F1} Mo ({speed / (1024 * 1024.0):F1} Mo/s)";
+                var pct = totalBytes > 0 ? Math.Clamp(bytesReceived * 100.0 / totalBytes, 0.0, 100.0) : 50.0;
+                var status = totalBytes > 0
+                    ? $"Téléchargement : {bytesReceived / (1024 * 1024.0):F1} / {totalBytes / (1024 * 1024.0):F1} Mo ({speed / (1024 * 1024.0):F1} Mo/s)"
+                    : $"Téléchargement : {bytesReceived / (1024 * 1024.0):F1} Mo ({speed / (1024 * 1024.0):F1} Mo/s)";
                 progress.Report(new DownloadProgressInfo(bytesReceived, totalBytes, pct, speed, status));
             }
+        }
+    }
+
+    private async Task<GitHubReleaseDto?> ResolveReleaseFromWebAsync(string repo, CancellationToken ct)
+    {
+        try
+        {
+            var latestUrl = $"https://github.com/{repo}/releases/latest";
+            using var req = new HttpRequestMessage(HttpMethod.Get, latestUrl);
+            using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            var finalPath = resp.RequestMessage?.RequestUri?.AbsolutePath ?? "";
+            var tag = finalPath.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+            if (string.IsNullOrWhiteSpace(tag) || tag.Equals("releases", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var pageHtml = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var expandedUrl = $"https://github.com/{repo}/releases/expanded_assets/{Uri.EscapeDataString(tag)}";
+            using var assetsReq = new HttpRequestMessage(HttpMethod.Get, expandedUrl);
+            using var assetsResp = await _httpClient.SendAsync(assetsReq, ct).ConfigureAwait(false);
+            if (!assetsResp.IsSuccessStatusCode)
+                return null;
+
+            var assetsHtml = await assetsResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var assets = new List<GitHubAssetDto>();
+
+            foreach (Match m in Regex.Matches(assetsHtml, @"href=""(?:https://github\.com)?(/[^""]+/releases/download/[^""]+)""", RegexOptions.IgnoreCase))
+            {
+                var relUrl = m.Groups[1].Value;
+                var fileName = Uri.UnescapeDataString(relUrl.Split('/').LastOrDefault() ?? "");
+                if (string.IsNullOrWhiteSpace(fileName))
+                    continue;
+
+                assets.Add(new GitHubAssetDto
+                {
+                    Name = fileName,
+                    BrowserDownloadUrl = "https://github.com" + relUrl,
+                    Size = 0
+                });
+            }
+
+            if (assets.Count == 0)
+                return null;
+
+            var plainBody = Regex.Replace(pageHtml, "<[^>]+>", " ");
+            return new GitHubReleaseDto
+            {
+                TagName = tag,
+                Name = tag,
+                Body = plainBody,
+                Assets = assets
+            };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.Warn($"Résolution web GitHub échouée pour '{repo}' : {ex.Message}");
+            return null;
         }
     }
 

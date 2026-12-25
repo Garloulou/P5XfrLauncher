@@ -220,24 +220,34 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        ShowInfo(InfoBarSeverity.Informational, "Installation en cours", "Téléchargement de la dernière version de BepInEx...");
+        var button = sender as Button;
+        if (button != null) button.IsEnabled = false;
 
-        var progress = new Progress<DownloadProgressInfo>(p =>
+        try
         {
-            DispatcherQueue.TryEnqueue(() =>
+            ShowInfo(InfoBarSeverity.Informational, "Installation en cours", "Téléchargement de BepInEx IL2CPP et XUnity.AutoTranslator...");
+
+            var progress = new Progress<DownloadProgressInfo>(p =>
             {
-                ShowInfo(InfoBarSeverity.Informational, "Installation en cours", p.StatusMessage);
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    ShowInfo(InfoBarSeverity.Informational, "Installation en cours", p.StatusMessage);
+                });
             });
-        });
 
-        var (success, msg) = await BepInExInstallService.Instance.InstallBepInExAsync(gameDir, progress);
-        if (success)
-        {
-            ShowInfo(InfoBarSeverity.Success, "BepInEx", msg);
+            var (success, msg) = await BepInExInstallService.Instance.InstallBepInExAsync(gameDir, progress);
+            if (success)
+            {
+                ShowInfo(InfoBarSeverity.Success, "BepInEx", msg);
+            }
+            else
+            {
+                ShowInfo(InfoBarSeverity.Error, "Échec BepInEx", msg);
+            }
         }
-        else
+        finally
         {
-            ShowInfo(InfoBarSeverity.Error, "Échec BepInEx", msg);
+            if (button != null) button.IsEnabled = true;
         }
     }
 

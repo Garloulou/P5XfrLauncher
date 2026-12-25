@@ -82,15 +82,39 @@ public sealed class GameLocator : IGameLocator
         if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
             return null;
 
-        if (IsValidGameDirectory(dir, out var exeName))
+        if (TryDetectExecutableInDirectory(dir, out var rootExe))
         {
-            return Path.Combine(dir, exeName);
+            return Path.Combine(dir, rootExe);
+        }
+
+        var clientPcDir = GetGameClientDirectory(dir);
+        if (!string.IsNullOrWhiteSpace(clientPcDir) &&
+            !string.Equals(clientPcDir, dir, StringComparison.OrdinalIgnoreCase) &&
+            TryDetectExecutableInDirectory(clientPcDir, out var clientExe))
+        {
+            return Path.Combine(clientPcDir, clientExe);
         }
 
         return null;
     }
 
     public bool IsValidGameDirectory(string? directoryPath, out string detectedExe)
+    {
+        detectedExe = string.Empty;
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+            return false;
+
+        if (TryDetectExecutableInDirectory(directoryPath, out detectedExe))
+            return true;
+
+        var clientPcDir = Path.Combine(directoryPath, "client", "pc");
+        if (Directory.Exists(clientPcDir) && TryDetectExecutableInDirectory(clientPcDir, out detectedExe))
+            return true;
+
+        return false;
+    }
+
+    private bool TryDetectExecutableInDirectory(string directoryPath, out string detectedExe)
     {
         detectedExe = string.Empty;
         if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
@@ -203,10 +227,33 @@ public sealed class GameLocator : IGameLocator
     {
         var searchRoots = new List<string>();
 
-        // 1. Steam Libraries
+        // 1. Steam Libraries (check appmanifest first for exact installdir, then common folders)
         var steamLibraries = SteamHelper.GetSteamLibraryFolders();
+        var appId = !string.IsNullOrWhiteSpace(_configService.Config.SteamAppId)
+            ? _configService.Config.SteamAppId.Trim()
+            : AppConstants.DefaultSteamAppId;
+
         foreach (var lib in steamLibraries)
         {
+            var manifestPath = Path.Combine(lib, "steamapps", $"appmanifest_{appId}.acf");
+            if (File.Exists(manifestPath))
+            {
+                try
+                {
+                    var manifestContent = File.ReadAllText(manifestPath);
+                    var match = System.Text.RegularExpressions.Regex.Match(manifestContent, @"""installdir""\s+""([^""]+)""", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (match.Success)
+                    {
+                        var installDir = Path.Combine(lib, "steamapps", "common", match.Groups[1].Value);
+                        if (Directory.Exists(installDir) && IsValidGameDirectory(installDir, out _))
+                        {
+                            return installDir;
+                        }
+                    }
+                }
+                catch { }
+            }
+
             var common = Path.Combine(lib, "steamapps", "common");
             if (Directory.Exists(common))
             {
