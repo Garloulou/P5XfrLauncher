@@ -356,6 +356,8 @@ public sealed partial class HomePage : Page
             ? _configService.Config.TranslationRepo.Trim()
             : AppConstants.DefaultTranslationRepo;
 
+        CheckTranslationUpdateButton.IsEnabled = false;
+        InstallBepInExButton.IsEnabled = false;
         DownloadProgressBar.Visibility = Visibility.Visible;
         DownloadProgressBar.IsIndeterminate = true;
         MainInfoBar.Severity = InfoBarSeverity.Informational;
@@ -406,6 +408,8 @@ public sealed partial class HomePage : Page
         finally
         {
             DownloadProgressBar.Visibility = Visibility.Collapsed;
+            CheckTranslationUpdateButton.IsEnabled = true;
+            InstallBepInExButton.IsEnabled = true;
         }
     }
 

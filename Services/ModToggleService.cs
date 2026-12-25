@@ -104,7 +104,8 @@ public sealed class ModToggleService : IModToggleService
             throw new DirectoryNotFoundException("Le dossier du jeu spécifié est introuvable.");
         }
 
-        if (!PathSecurityHelper.IsDirectoryWritable(gameDir))
+        var targetDir = GameLocator.GetGameClientDirectory(gameDir);
+        if (!PathSecurityHelper.IsDirectoryWritable(targetDir) && !PathSecurityHelper.IsDirectoryWritable(gameDir))
         {
             throw new UnauthorizedAccessException("Le dossier du jeu est protégé en écriture. Lancez le launcher en tant qu'administrateur ou modifiez les autorisations du dossier.");
         }
